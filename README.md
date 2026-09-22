@@ -122,6 +122,8 @@ MAIMAI_CACHE_PATH=data/maimai_cache
 | `刷新成绩` | 刷新自己的最新成绩数据 |
 | `wmrk <歌曲名/别名/ID>` | 查询该歌曲在本群的排行榜（默认最高难度）|
 | `wmrk <歌曲名/别名/ID> <难度>` | 查询指定难度的排行榜 |
+| `逆wmrk <歌曲名/别名/ID> [难度]` | 按成绩从低到高查询排行榜 |
+| `dxrk <歌曲名/别名/ID> [难度]` | 按 DX 分从高到低查询排行榜 |
 | `wmbm <歌曲名/别名/ID>` | 查询歌曲的别名信息 |
 | `wmrt` | 查看本群全部 Rating 排行榜（前 10 名）|
 | `wmrt<分段>` | 查看指定分段的 Rating 排行榜（前 10 名）|
@@ -133,6 +135,7 @@ MAIMAI_CACHE_PATH=data/maimai_cache
 - `红` - Expert
 - `紫` - Master
 - `白` - Re:Master
+- 排行榜歌曲名或别名两侧可添加 `dx`、`标` 或 `标准`，筛选 DX 谱面或标准谱面；宴谱标签支持前置或后置
 
 #### Rating 分段参数
 

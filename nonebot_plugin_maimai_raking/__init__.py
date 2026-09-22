@@ -78,6 +78,8 @@ __plugin_meta__ = PluginMetadata(
     - 退出排行榜 [QQ号/@用户]
     - 刷新成绩
     - wmrk <歌曲名/别名/ID> [难度]
+    - 逆wmrk <歌曲名/别名/ID> [难度] - 按成绩从低到高排行
+    - dxrk <歌曲名/别名/ID> [难度] - 按 DX 分排行
     - wmbm <歌曲名/别名/ID>
     - wmrt [分段] - 查看本群 Rating 排行榜
       例如：wmrt 查询全部，wmrt5 查询15000分段
@@ -239,6 +241,35 @@ _RANKING_DIFFICULTY_NAMES = {
     10: "宴谱",
 }
 
+_RANKING_CHART_TYPES = {
+    "dx": "dx",
+    "标准": "standard",
+    "标": "standard",
+    "standard": "standard",
+    "sd": "standard",
+}
+
+
+def _ranking_chart_type(token: str) -> Optional[str]:
+    """解析排行榜查询中的 DX/标准谱面标签。"""
+    return _RANKING_CHART_TYPES.get(_normalize_command_token(token))
+
+
+def _filter_ranking_chart_results(
+    results: List[SongSearchResult], chart_type: Optional[str]
+) -> List[SongSearchResult]:
+    if chart_type is None:
+        return results
+    filtered = []
+    for result in results:
+        song = result.song
+        if is_utage_song(song):
+            continue
+        is_dx = _normalize_command_token(str(song.get("type", ""))) == "dx"
+        if (chart_type == "dx") == is_dx:
+            filtered.append(result)
+    return filtered
+
 
 def _format_song_candidates(results: List[SongSearchResult]) -> str:
     candidates = []
@@ -281,18 +312,28 @@ async def _resolve_song_query(query: str) -> Tuple[Optional[dict], Optional[str]
 async def _resolve_ranking_query(
     query: str,
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
-    """解析 wmrk 的歌曲和可选难度参数。"""
+    """解析排行榜歌曲、难度、谱面类型和宴谱标签。"""
     query = query.strip()
-    full_results = await api.search_songs(query, limit=5)
-
-    # 完整查询本身是精确歌曲名/别名时，优先按歌曲名处理，避免把标题末尾
-    # 的“紫”“白”等文字误认为难度参数。
-    if full_results and full_results[0].score >= 940:
-        return full_results[0].song, None, None
-
     parts = query.split()
+    chart_type = None
+
+    # DX/标准标签既可以放在歌曲名前，也可以放在歌曲名后。循环处理两端，
+    # 也兼容“dx 标 歌曲名”这类组合写法。
+    while len(parts) > 1:
+        leading_type = _ranking_chart_type(parts[0])
+        trailing_type = _ranking_chart_type(parts[-1])
+        if leading_type is not None:
+            chart_type = leading_type
+            parts.pop(0)
+            continue
+        if trailing_type is not None:
+            chart_type = trailing_type
+            parts.pop()
+            continue
+        break
+
     target_difficulty = None
-    song_query = query
+    song_query = " ".join(parts).strip()
     utage_requested = False
     utage_marker = None
     if len(parts) > 1:
@@ -309,18 +350,32 @@ async def _resolve_ranking_query(
                     target_difficulty = None
                 break
 
-        if song_query == query:
-            possible_marker = api._normalize_search_text(parts[-1], compact=True)
-            if possible_marker in api.get_utage_markers():
-                utage_requested = True
-                utage_marker = parts[-1]
-                song_query = " ".join(parts[:-1]).strip()
+    # 宴谱标签也允许放在歌曲名前；原有的后置写法继续保留。方括号会在
+    # compact 规范化时去掉，因此 [宴]、［宴］和宴都可以使用。
+    song_parts = song_query.split()
+    utage_markers = api.get_utage_markers()
+    marker_indexes = []
+    if len(song_parts) > 1:
+        marker_indexes = [0, -1]
+    for marker_index in marker_indexes:
+        possible_marker = api._normalize_search_text(
+            song_parts[marker_index], compact=True
+        )
+        if possible_marker in {"宴", "宴谱", "utage", "utage谱"}:
+            utage_requested = True
+            utage_marker = None
+            song_parts.pop(marker_index)
+            break
+        if possible_marker in utage_markers:
+            utage_requested = True
+            utage_marker = song_parts[marker_index]
+            song_parts.pop(marker_index)
+            break
+    song_query = " ".join(song_parts).strip()
 
-    results = (
-        full_results
-        if song_query == query
-        else await api.search_songs(song_query, limit=5)
-    )
+    results = await api.search_songs(song_query, limit=5) if song_query else []
+    results = _filter_ranking_chart_results(results, chart_type)
+
     if not results:
         return None, target_difficulty, None
     if api.is_ambiguous_song_search(results):
@@ -1209,6 +1264,8 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
 
 
 query_ranking = on_command("wmrk", priority=10, block=True)
+query_reverse_ranking = on_command("逆wmrk", priority=10, block=True)
+query_dx_ranking = on_command("dxrk", priority=10, block=True)
 query_song_info = on_command("wmbm", priority=10, block=True)
 query_rating_ranking = on_command("wmrt", priority=10, block=True)
 
@@ -1230,9 +1287,16 @@ remove_alias_command = on_command(
 toggle_wmrt = on_command("开启wmrt", aliases={"关闭wmrt"}, priority=10, block=True, 
                         permission=SUPERUSER | GROUP_ADMIN | GROUP_OWNER)
 
-@query_ranking.handle()
-async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    """查询歌曲排行榜"""
+async def _handle_song_ranking(
+    matcher,
+    bot: Bot,
+    event: GroupMessageEvent,
+    args: Message,
+    *,
+    sort_by: str = "achievements",
+    ascending: bool = False,
+):
+    """执行歌曲排行榜查询，供 wmrk、逆wmrk 和 dxrk 共用。"""
     group_id = str(event.group_id)
     
     if not await db.is_group_enabled(group_id):
@@ -1240,11 +1304,12 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     
     query = args.extract_plain_text().strip()
     if not query:
-        await query_ranking.finish(
+        await matcher.finish(
             "请输入歌曲名称、别名或 ID！\n"
             "例如: wmrk 群青\n"
             "可选难度: wmrk 群青 紫\n"
-            "宴谱: wmrk 原歌名/别名 宴（多个宴谱可用方括号内标签区分）"
+            "谱面标签: wmrk dx 群青 / wmrk 群青 标准\n"
+            "宴谱: wmrk 宴 原歌名/别名（标签前后均可）"
         )
         return
     
@@ -1253,14 +1318,14 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
         song, target_difficulty, search_hint = await _resolve_ranking_query(query)
     except Exception as e:
         logger.error(f"查找歌曲时出错: {e}")
-        await query_ranking.finish("❌ 查询失败，请稍后重试！")
+        await matcher.finish("❌ 查询失败，请稍后重试！")
         return
     
     if search_hint:
-        await query_ranking.finish(f"❌ {search_hint}")
+        await matcher.finish(f"❌ {search_hint}")
         return
     if not song:
-        await query_ranking.finish("❌ 未找到歌曲")
+        await matcher.finish("❌ 未找到歌曲")
         return
     
     song_id = int(song["id"])  # 确保转换为整数
@@ -1269,7 +1334,7 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 获取群内用户的该歌曲成绩
     users = await db.get_group_users(group_id)
     if not users:
-        await query_ranking.finish("本群暂无用户加入排行榜！")
+        await matcher.finish("本群暂无用户加入排行榜！")
         return
     
     # 收集成绩数据
@@ -1307,7 +1372,7 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
                 })
     
     if not ranking_data:
-        await query_ranking.finish(f"本群暂无人游玩过《{song_title}》！")
+        await matcher.finish(f"本群暂无人游玩过《{song_title}》！")
         return
     
     # 如果指定了难度，只显示该难度的成绩
@@ -1317,7 +1382,7 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
             difficulty_name = _RANKING_DIFFICULTY_NAMES.get(
                 target_difficulty, str(target_difficulty)
             )
-            await query_ranking.finish(
+            await matcher.finish(
                 f"本群暂无人游玩过《{song_title}》的 {difficulty_name} 难度！"
             )
             return
@@ -1326,8 +1391,21 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
         max_difficulty = max(r["level_index"] for r in ranking_data)
         ranking_data = [r for r in ranking_data if r["level_index"] == max_difficulty]
     
-    # 按成绩排序（降序）
-    ranking_data.sort(key=lambda x: -x["achievements"])
+    def _numeric_value(value) -> float:
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    if sort_by == "dxScore":
+        ranking_data.sort(
+            key=lambda item: _numeric_value(item.get("dxScore")), reverse=True
+        )
+    else:
+        ranking_data.sort(
+            key=lambda item: _numeric_value(item.get("achievements")),
+            reverse=not ascending,
+        )
     
     # 限制显示前20名
     ranking_data = ranking_data[:20]
@@ -1337,11 +1415,33 @@ async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
         image_bytes = await render_ranking_image(song, ranking_data, api)
     except Exception as e:
         logger.error(f"生成排行榜图片时出错: {e}")
-        await query_ranking.finish("❌ 生成图片失败，请稍后重试！")
+        await matcher.finish("❌ 生成图片失败，请稍后重试！")
         return
     
     msg = MessageSegment.image(image_bytes)
-    await query_ranking.finish(msg)
+    await matcher.finish(msg)
+
+
+@query_ranking.handle()
+async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    """查询歌曲排行榜。"""
+    await _handle_song_ranking(query_ranking, bot, event, args)
+
+
+@query_reverse_ranking.handle()
+async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    """按成绩从低到高查询歌曲排行榜。"""
+    await _handle_song_ranking(
+        query_reverse_ranking, bot, event, args, ascending=True
+    )
+
+
+@query_dx_ranking.handle()
+async def _(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    """按 DX 分从高到低查询歌曲排行榜。"""
+    await _handle_song_ranking(
+        query_dx_ranking, bot, event, args, sort_by="dxScore"
+    )
 
 
 @query_song_info.handle()
