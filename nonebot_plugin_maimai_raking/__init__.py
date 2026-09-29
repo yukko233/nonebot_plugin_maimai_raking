@@ -77,8 +77,8 @@ __plugin_meta__ = PluginMetadata(
     - 加入排行榜 [QQ号/@用户]
     - 退出排行榜 [QQ号/@用户]
     - 刷新成绩
-    - wmrk <歌曲名/别名/ID> [难度]
-    - 逆wmrk <歌曲名/别名/ID> [难度] - 按成绩从低到高排行
+    - wmrk <歌曲名/别名/ID> [难度] - 按成绩排行；可在歌曲名前或后加 dx/标/宴谱 标签（标签与歌曲名之间可不加空格）
+    - 逆wmrk <歌曲名/别名/ID> [难度] - 取成绩垫底的玩家，图片按成绩从高到低显示
     - dxrk <歌曲名/别名/ID> [难度] - 按 DX 分排行
     - wmbm <歌曲名/别名/ID>
     - wmrt [分段] - 查看本群 Rating 排行榜
@@ -255,6 +255,66 @@ def _ranking_chart_type(token: str) -> Optional[str]:
     return _RANKING_CHART_TYPES.get(_normalize_command_token(token))
 
 
+# 允许紧贴歌曲名书写的标签。
+_ATTACHED_RANKING_TAGS = (
+    "standard",
+    "utage谱",
+    "utage",
+    "宴谱",
+    "标准",
+    "dx",
+    "sd",
+    "标",
+    "宴",
+)
+
+# 长标签优先，避免“宴谱”被更短的“宴”抢先命中。
+_ATTACHED_RANKING_TAGS_BY_LENGTH = tuple(
+    sorted(_ATTACHED_RANKING_TAGS, key=len, reverse=True)
+)
+
+
+def _detach_ranking_tags(query: str) -> str:
+    """把紧贴歌曲名的 DX/标准、宴谱标签拆成独立 token。
+
+    ``dx群青``、``群青dx``、``宴谱洗脑``、``洗脑宴谱`` 这类没有空格的写法
+    会在这里补上空格，后续仍复用按空格切分的解析逻辑；原本就带空格的写法
+    不受影响。
+    """
+    text = query.strip()
+    while True:
+        detached = _detach_ranking_tag_side(text, prefix=True)
+        if detached is None:
+            detached = _detach_ranking_tag_side(text, prefix=False)
+        if detached is None:
+            return text
+        text = detached
+
+
+def _detach_ranking_tag_side(text: str, *, prefix: bool) -> Optional[str]:
+    """按最长标签拆下某一侧的紧贴标签；拆不动时返回 ``None``。"""
+    folded = text.casefold()
+    for tag in _ATTACHED_RANKING_TAGS_BY_LENGTH:
+        if len(text) <= len(tag):
+            continue
+        tag_length = len(tag)
+        if prefix:
+            if not folded.startswith(tag.casefold()):
+                continue
+            rest = text[tag_length:]
+            if not rest[:1].strip():
+                # 已经带空格，说明这个标签拆过了；回调到更短的标签会切坏歌名。
+                return None
+            return f"{tag} {rest.strip()}"
+        if not folded.endswith(tag.casefold()):
+            continue
+        head = text[: len(text) - tag_length]
+        if not head[-1:].strip():
+            return None
+        return f"{head.strip()} {tag}"
+    return None
+
+
 def _filter_ranking_chart_results(
     results: List[SongSearchResult], chart_type: Optional[str]
 ) -> List[SongSearchResult]:
@@ -312,7 +372,28 @@ async def _resolve_song_query(query: str) -> Tuple[Optional[dict], Optional[str]
 async def _resolve_ranking_query(
     query: str,
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
-    """解析排行榜歌曲、难度、谱面类型和宴谱标签。"""
+    """解析排行榜歌曲、难度、谱面类型和宴谱标签。
+
+    优先按“标签紧贴歌曲名”的写法解析，例如 ``dx群青``、``群青标``、
+    ``宴谱洗脑``；万一歌曲名本身就以这些字样开头或结尾，再退回原始查询，
+    避免把歌名切坏。
+    """
+    query = query.strip()
+    detached = _detach_ranking_tags(query)
+    candidates = [detached] if detached == query else [detached, query]
+    for candidate in candidates:
+        song, target_difficulty, search_hint = await _resolve_ranking_query_once(
+            candidate
+        )
+        if song is not None or search_hint is not None:
+            return song, target_difficulty, search_hint
+    return None, None, None
+
+
+async def _resolve_ranking_query_once(
+    query: str,
+) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
+    """解析单个候选写法；解析不到歌曲时返回空结果。"""
     query = query.strip()
     parts = query.split()
     chart_type = None
@@ -1287,6 +1368,41 @@ remove_alias_command = on_command(
 toggle_wmrt = on_command("开启wmrt", aliases={"关闭wmrt"}, priority=10, block=True, 
                         permission=SUPERUSER | GROUP_ADMIN | GROUP_OWNER)
 
+def _sort_ranking_data(
+    ranking_data: List[dict],
+    *,
+    sort_by: str = "achievements",
+    ascending: bool = False,
+    limit: int = 20,
+) -> List[dict]:
+    """排序并截断排行榜数据，返回图片里的显示顺序。
+
+    ``ascending`` 供逆wmrk 使用：先按成绩从低到高选出垫底的若干名，再把
+    这些行倒序排列，这样图片里的成绩数字自上而下是从大到小。
+    """
+    def _numeric_value(value) -> float:
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    if sort_by == "dxScore":
+        ranking_data.sort(
+            key=lambda item: _numeric_value(item.get("dxScore")), reverse=True
+        )
+    else:
+        ranking_data.sort(
+            key=lambda item: _numeric_value(item.get("achievements")),
+            reverse=not ascending,
+        )
+
+    # 限制显示前20名
+    ranking_data = ranking_data[:limit]
+    if ascending:
+        ranking_data.reverse()
+    return ranking_data
+
+
 async def _handle_song_ranking(
     matcher,
     bot: Bot,
@@ -1308,8 +1424,8 @@ async def _handle_song_ranking(
             "请输入歌曲名称、别名或 ID！\n"
             "例如: wmrk 群青\n"
             "可选难度: wmrk 群青 紫\n"
-            "谱面标签: wmrk dx 群青 / wmrk 群青 标准\n"
-            "宴谱: wmrk 宴 原歌名/别名（标签前后均可）"
+            "谱面标签: wmrk dx 群青 / wmrk dx群青 / wmrk 群青 标准（空格可省略）\n"
+            "宴谱: wmrk 宴 原歌名/别名（标签前后均可，空格可省略）"
         )
         return
     
@@ -1391,24 +1507,10 @@ async def _handle_song_ranking(
         max_difficulty = max(r["level_index"] for r in ranking_data)
         ranking_data = [r for r in ranking_data if r["level_index"] == max_difficulty]
     
-    def _numeric_value(value) -> float:
-        try:
-            return float(value or 0)
-        except (TypeError, ValueError):
-            return 0.0
-
-    if sort_by == "dxScore":
-        ranking_data.sort(
-            key=lambda item: _numeric_value(item.get("dxScore")), reverse=True
-        )
-    else:
-        ranking_data.sort(
-            key=lambda item: _numeric_value(item.get("achievements")),
-            reverse=not ascending,
-        )
-    
-    # 限制显示前20名
-    ranking_data = ranking_data[:20]
+    # 排序、截断并决定图片里的显示顺序
+    ranking_data = _sort_ranking_data(
+        ranking_data, sort_by=sort_by, ascending=ascending
+    )
     
     # 生成排行榜图片
     try:
