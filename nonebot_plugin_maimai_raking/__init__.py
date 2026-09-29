@@ -77,8 +77,8 @@ __plugin_meta__ = PluginMetadata(
     - 加入排行榜 [QQ号/@用户]
     - 退出排行榜 [QQ号/@用户]
     - 刷新成绩
-    - wmrk <歌曲名/别名/ID> [难度] - 按成绩排行；可在歌曲名前或后加 dx/标/宴谱 标签（标签与歌曲名之间可不加空格）
-    - 逆wmrk <歌曲名/别名/ID> [难度] - 取成绩垫底的玩家，图片按成绩从高到低显示
+    - wmrk <歌曲名/别名/ID> [难度] - 按成绩排行；可在歌曲名前或后加 dx/标/宴 标签（标签与歌曲名之间可不加空格）
+    - 逆wmrk <歌曲名/别名/ID> [难度] - 只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）
     - dxrk <歌曲名/别名/ID> [难度] - 按 DX 分排行
     - wmbm <歌曲名/别名/ID>
     - wmrt [分段] - 查看本群 Rating 排行榜
@@ -255,63 +255,70 @@ def _ranking_chart_type(token: str) -> Optional[str]:
     return _RANKING_CHART_TYPES.get(_normalize_command_token(token))
 
 
-# 允许紧贴歌曲名书写的标签。
-_ATTACHED_RANKING_TAGS = (
-    "standard",
-    "utage谱",
-    "utage",
-    "宴谱",
-    "标准",
-    "dx",
-    "sd",
-    "标",
-    "宴",
-)
+# 允许紧贴歌曲名书写的 DX/标准谱面标签。宴谱侧只认“宴”和曲库里宴谱自带的
+# 方括号标签（如 奏、協、発、玉），这些标签随曲库变化，由
+# ``_utage_attached_tags`` 动态收集。
+_ATTACHED_CHART_TYPE_TAGS = ("standard", "dx", "sd", "标准", "标")
 
-# 长标签优先，避免“宴谱”被更短的“宴”抢先命中。
-_ATTACHED_RANKING_TAGS_BY_LENGTH = tuple(
-    sorted(_ATTACHED_RANKING_TAGS, key=len, reverse=True)
-)
+# 与曲库无关的宴谱标签；其余宴谱标签取自歌曲标题的方括号。
+_UTAGE_ATTACHED_FALLBACK = "宴"
 
 
-def _detach_ranking_tags(query: str) -> str:
-    """把紧贴歌曲名的 DX/标准、宴谱标签拆成独立 token。
+def _utage_attached_tags() -> Tuple[str, ...]:
+    """收集紧贴写法可用的宴谱标签：``宴`` 加上曲库中宴谱自带的标签。"""
+    tags = {_UTAGE_ATTACHED_FALLBACK}
+    for song in api.music_data:
+        if not isinstance(song, dict):
+            continue
+        title_parts = split_utage_title(song.get("title"))
+        if title_parts is not None and title_parts[0]:
+            tags.add(title_parts[0])
+    return tuple(sorted(tags, key=len, reverse=True))
 
-    ``dx群青``、``群青dx``、``宴谱洗脑``、``洗脑宴谱`` 这类没有空格的写法
-    会在这里补上空格，后续仍复用按空格切分的解析逻辑；原本就带空格的写法
-    不受影响。
+
+def _detach_ranking_tags(query: str, utage_tags: Tuple[str, ...] = ()) -> str:
+    """把紧贴歌曲名的谱面标签拆成独立 token。
+
+    ``dx群青``、``群青dx``、``宴洗脑``、``洗脑宴``、``玉gdp`` 这类没有空格的
+    写法会在这里补上空格，后续仍复用按空格切分的解析逻辑；原本就带空格的
+    写法不受影响。
     """
     text = query.strip()
+    tags = tuple(
+        sorted(set(_ATTACHED_CHART_TYPE_TAGS) | set(utage_tags), key=len, reverse=True)
+    )
+    # 预计算规范化后的标签：简繁转换不便宜，避免每次比较都重跑一遍。
+    normalized_tags = tuple(
+        (tag, api._normalize_search_text(tag, compact=True)) for tag in tags
+    )
     while True:
-        detached = _detach_ranking_tag_side(text, prefix=True)
+        detached = _detach_ranking_tag_side(text, normalized_tags, prefix=True)
         if detached is None:
-            detached = _detach_ranking_tag_side(text, prefix=False)
+            detached = _detach_ranking_tag_side(text, normalized_tags, prefix=False)
         if detached is None:
             return text
         text = detached
 
 
-def _detach_ranking_tag_side(text: str, *, prefix: bool) -> Optional[str]:
+def _detach_ranking_tag_side(
+    text: str, normalized_tags: Tuple[Tuple[str, str], ...], *, prefix: bool
+) -> Optional[str]:
     """按最长标签拆下某一侧的紧贴标签；拆不动时返回 ``None``。"""
-    folded = text.casefold()
-    for tag in _ATTACHED_RANKING_TAGS_BY_LENGTH:
-        if len(text) <= len(tag):
-            continue
+    # 长标签优先，避免被更短的标签抢先命中（如 standard 与 sd）；比较时用
+    # 规范化后的文本，兼容日文异体字和全角字符。
+    for tag, normalized_tag in normalized_tags:
         tag_length = len(tag)
-        if prefix:
-            if not folded.startswith(tag.casefold()):
-                continue
-            rest = text[tag_length:]
-            if not rest[:1].strip():
-                # 已经带空格，说明这个标签拆过了；回调到更短的标签会切坏歌名。
-                return None
-            return f"{tag} {rest.strip()}"
-        if not folded.endswith(tag.casefold()):
+        if len(text) <= tag_length:
             continue
-        head = text[: len(text) - tag_length]
-        if not head[-1:].strip():
+        raw = text[:tag_length] if prefix else text[len(text) - tag_length:]
+        if api._normalize_search_text(raw, compact=True) != normalized_tag:
+            continue
+        rest = text[tag_length:] if prefix else text[: len(text) - tag_length]
+        boundary = rest[:1] if prefix else rest[-1:]
+        if not boundary.strip():
+            # 已经带空格，说明这个标签拆过了；换更短的标签会切坏歌名。
             return None
-        return f"{head.strip()} {tag}"
+        return f"{tag} {rest.strip()}" if prefix else f"{rest.strip()} {tag}"
     return None
 
 
@@ -374,12 +381,12 @@ async def _resolve_ranking_query(
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
     """解析排行榜歌曲、难度、谱面类型和宴谱标签。
 
-    优先按“标签紧贴歌曲名”的写法解析，例如 ``dx群青``、``群青标``、
-    ``宴谱洗脑``；万一歌曲名本身就以这些字样开头或结尾，再退回原始查询，
-    避免把歌名切坏。
+    优先按“标签紧贴歌曲名”的写法解析，例如 ``dx群青``、``群青标``、``宴洗脑``、
+    ``玉gdp``；万一歌曲名本身就以这些字样开头或结尾，再退回原始查询，避免把
+    歌名切坏。
     """
     query = query.strip()
-    detached = _detach_ranking_tags(query)
+    detached = _detach_ranking_tags(query, _utage_attached_tags())
     candidates = [detached] if detached == query else [detached, query]
     for candidate in candidates:
         song, target_difficulty, search_hint = await _resolve_ranking_query_once(
@@ -1375,10 +1382,10 @@ def _sort_ranking_data(
     ascending: bool = False,
     limit: int = 20,
 ) -> List[dict]:
-    """排序并截断排行榜数据，返回图片里的显示顺序。
+    """排序、截断并写入图片里显示的名次，返回图片的显示顺序。
 
-    ``ascending`` 供逆wmrk 使用：先按成绩从低到高选出垫底的若干名，再把
-    这些行倒序排列，这样图片里的成绩数字自上而下是从大到小。
+    ``ascending`` 供逆wmrk 使用：只取成绩垫底的若干名，名次同样倒序，垫底的
+    人名次等于参与人数，自上而下依次递减（43、42、41……）。
     """
     def _numeric_value(value) -> float:
         try:
@@ -1396,11 +1403,16 @@ def _sort_ranking_data(
             reverse=not ascending,
         )
 
-    # 限制显示前20名
+    # 名次取自参与统计的全量玩家，再限制显示前20名
+    total_players = len(ranking_data)
     ranking_data = ranking_data[:limit]
-    if ascending:
-        ranking_data.reverse()
-    return ranking_data
+
+    rows = []
+    for index, item in enumerate(ranking_data):
+        row = dict(item)
+        row["display_rank"] = total_players - index if ascending else index + 1
+        rows.append(row)
+    return rows
 
 
 async def _handle_song_ranking(
@@ -1425,7 +1437,7 @@ async def _handle_song_ranking(
             "例如: wmrk 群青\n"
             "可选难度: wmrk 群青 紫\n"
             "谱面标签: wmrk dx 群青 / wmrk dx群青 / wmrk 群青 标准（空格可省略）\n"
-            "宴谱: wmrk 宴 原歌名/别名（标签前后均可，空格可省略）"
+            "宴谱: wmrk 宴 原歌名/别名（标签前后均可，空格可省略，如 宴太空哈利 / 太空哈利宴 / 玉gdp）"
         )
         return
     

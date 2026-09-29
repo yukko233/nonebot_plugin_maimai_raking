@@ -512,7 +512,10 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
 
     # ── 行渲染循环 ──
     for i, data in enumerate(ranking_data):
-        rank = i + 1
+        # 逆wmrk 的名次也是倒序的，由调用方写入 display_rank。
+        rank = data.get("display_rank")
+        if rank is None:
+            rank = i + 1
         
         # 背景色（渐变交替 + 边框）
         if i % 2 == 0:
@@ -706,7 +709,7 @@ COLOR_SECTION_BG = (245, 245, 255)  # 分区背景色
 HELP_USER_COMMANDS = [
     ("查询指令", [
         ("wmrk <歌曲名> [难度]", "查询歌曲排行榜，可选难度和 DX/标准谱面标签（标签与歌曲名之间可不加空格）"),
-        ("逆wmrk <歌曲名> [难度]", "取成绩垫底的玩家，图片按成绩从高到低显示"),
+        ("逆wmrk <歌曲名> [难度]", "只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）"),
         ("dxrk <歌曲名> [难度]", "按 DX 分从高到低查询歌曲排行榜"),
         ("wmbm <歌曲名>", "查询歌曲详细信息（名称、ID、别名）"),
         ("wmrt [分段]", "查看本群 Rating 排行榜，如 wmrt5 查15000分段"),
