@@ -5,6 +5,7 @@ import httpx
 import json
 import sqlite3
 import unicodedata
+from functools import lru_cache
 from opencc import OpenCC
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -25,10 +26,44 @@ _JAPANESE_TO_TRADITIONAL = OpenCC("jp2t.json")
 _TRADITIONAL_TO_SIMPLIFIED = OpenCC("t2s.json")
 
 
+@lru_cache(maxsize=65536)
 def _normalize_cjk_variants(value: str) -> str:
     """将日文新字体、繁体字统一为简体字，供搜索匹配使用。"""
     traditional = _JAPANESE_TO_TRADITIONAL.convert(value)
     return _TRADITIONAL_TO_SIMPLIFIED.convert(traditional)
+
+
+@lru_cache(maxsize=65536)
+def _cached_normalize_search_text(value: str, compact: bool = False) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold().strip()
+    normalized = _normalize_cjk_variants(normalized)
+    if compact:
+        return "".join(
+            char
+            for char in normalized
+            if not char.isspace()
+            and not unicodedata.category(char).startswith("P")
+        )
+    return " ".join(normalized.split())
+
+
+def _alias_explicit_chart_type(alias: Any) -> Optional[str]:
+    """识别别名是否显式指定了 DX 或标准谱面。"""
+    if not isinstance(alias, str):
+        return None
+    normalized = _cached_normalize_search_text(alias, compact=True)
+    if not normalized:
+        return None
+    if normalized in {"iidx"}:
+        return None
+    if normalized.startswith("dx") or normalized.endswith("dx"):
+        return "dx"
+    if (
+        normalized.startswith(("standard", "sd", "标准", "标"))
+        or normalized.endswith(("standard", "sd", "标准", "标"))
+    ):
+        return "standard"
+    return None
 
 
 @dataclass(frozen=True)
@@ -87,8 +122,8 @@ class MaimaiAPI:
         self.alias_url = "https://www.yuzuchan.moe/api/maimaidx/maimaidxalias"
         self.alias_lxns_url = "https://maimai.lxns.net/api/v0/maimai/alias/list"
         self.alias_dxrating_url = "https://miruku.dxrating.net/api/v1/aliases"
-        # ID 映射规则发生变化时必须使旧缓存失效，避免继续使用未转换的落雪 ID。
-        self.alias_cache_version = 3
+        # ID 映射或别名合并规则发生变化时使旧缓存失效。
+        self.alias_cache_version = 4
 
         # 缓存数据
         self.music_data: List[dict] = []
@@ -171,57 +206,97 @@ class MaimaiAPI:
         """规范化歌名，用于匹配 DXRating 返回的歌名。"""
         if not isinstance(title, str):
             return ""
-        normalized = unicodedata.normalize("NFKC", title).casefold().strip()
-        normalized = _normalize_cjk_variants(normalized)
-        return "".join(char for char in normalized if not char.isspace())
+        return _cached_normalize_search_text(title, compact=False).replace(" ", "")
 
     @staticmethod
     def _normalize_search_text(value: Any, compact: bool = False) -> str:
         """规范化搜索文本，兼容全角字符、大小写和常见分隔符。"""
         if value is None:
             return ""
-        normalized = unicodedata.normalize("NFKC", str(value)).casefold().strip()
-        normalized = _normalize_cjk_variants(normalized)
-        if compact:
-            return "".join(
-                char
-                for char in normalized
-                if not char.isspace()
-                and not unicodedata.category(char).startswith("P")
-            )
-        return " ".join(normalized.split())
+        text = value if isinstance(value, str) else str(value)
+        return _cached_normalize_search_text(text, compact=compact)
 
     @classmethod
     def _score_search_term(
-        cls, query: str, candidate: str, field: str
+        cls,
+        query: str,
+        candidate: str,
+        field: str,
+        *,
+        query_normalized: Optional[str] = None,
+        query_compact: Optional[str] = None,
+        allow_fuzzy: bool = True,
+        fuzzy_matcher: Optional[SequenceMatcher] = None,
     ) -> Optional[Tuple[int, str]]:
         """计算歌曲名或别名与查询词的匹配分数。"""
-        query_normalized = cls._normalize_search_text(query)
-        candidate_normalized = cls._normalize_search_text(candidate)
-        query_compact = cls._normalize_search_text(query, compact=True)
-        candidate_compact = cls._normalize_search_text(candidate, compact=True)
+        if query_normalized is None:
+            query_normalized = cls._normalize_search_text(query)
+        if query_compact is None:
+            query_compact = cls._normalize_search_text(query, compact=True)
+        return cls._score_normalized_term(
+            query_normalized,
+            query_compact,
+            cls._normalize_search_text(candidate),
+            cls._normalize_search_text(candidate, compact=True),
+            field,
+            allow_fuzzy=allow_fuzzy,
+            fuzzy_matcher=fuzzy_matcher,
+        )
+
+    @classmethod
+    def _score_normalized_term(
+        cls,
+        query_normalized: str,
+        query_compact: str,
+        candidate_normalized: str,
+        candidate_compact: str,
+        field: str,
+        *,
+        allow_fuzzy: bool = True,
+        fuzzy_matcher: Optional[SequenceMatcher] = None,
+    ) -> Optional[Tuple[int, str]]:
+        """基于已规范化的查询词与候选词计算匹配分数。"""
         if not query_normalized or not candidate_normalized:
             return None
 
         title_bonus = 20 if field == "title" else 0
         if query_normalized == candidate_normalized:
             return 1000 + title_bonus, f"{field}_exact"
-        if query_compact == candidate_compact:
+        if query_compact and candidate_compact and query_compact == candidate_compact:
             return 940 + title_bonus, f"{field}_normalized"
 
+        effective_query = query_compact or query_normalized
         # 单字符查询只接受精确匹配，避免一个字匹配到大量无关歌曲。
-        if len(query_compact) < 2:
+        if len(effective_query) < 2:
             return None
         if candidate_normalized.startswith(query_normalized):
             return 840 + title_bonus, f"{field}_prefix"
-        if candidate_compact.startswith(query_compact):
+        if (
+            query_compact
+            and candidate_compact
+            and candidate_compact.startswith(query_compact)
+        ):
             return 820 + title_bonus, f"{field}_normalized_prefix"
         if query_normalized in candidate_normalized:
             return 740 + title_bonus, f"{field}_contains"
-        if query_compact in candidate_compact:
+        if query_compact and candidate_compact and query_compact in candidate_compact:
             return 720 + title_bonus, f"{field}_normalized_contains"
 
-        similarity = SequenceMatcher(None, query_compact, candidate_compact).ratio()
+        if not allow_fuzzy or not query_compact or not candidate_compact:
+            return None
+        if fuzzy_matcher is not None:
+            fuzzy_matcher.set_seq1(candidate_compact)
+            if (
+                fuzzy_matcher.real_quick_ratio() < 0.72
+                or fuzzy_matcher.quick_ratio() < 0.72
+            ):
+                return None
+            similarity = fuzzy_matcher.ratio()
+        else:
+            matcher = SequenceMatcher(None, query_compact, candidate_compact)
+            if matcher.real_quick_ratio() < 0.72 or matcher.quick_ratio() < 0.72:
+                return None
+            similarity = matcher.ratio()
         if similarity >= 0.72:
             return 300 + int(similarity * 100) + title_bonus, f"{field}_fuzzy"
         return None
@@ -350,6 +425,59 @@ class MaimaiAPI:
                 mapped_ids.append(water_song_id)
         return lxns_id_map
 
+    def _filter_song_ids_for_alias(
+        self, song_ids: List[int], alias: Any, songs_by_id: Dict[int, dict]
+    ) -> List[int]:
+        """当同一首歌存在 SD/DX 双谱面时，将带显式谱面标签的别名仅归入对应谱面。"""
+        if len(song_ids) <= 1:
+            return song_ids
+        explicit_type = _alias_explicit_chart_type(alias)
+        if explicit_type is None:
+            return song_ids
+        matched = []
+        for song_id in song_ids:
+            song = songs_by_id.get(song_id)
+            if not isinstance(song, dict):
+                continue
+            is_dx = str(song.get("type", "")).strip().casefold() == "dx"
+            if (explicit_type == "dx") == is_dx:
+                matched.append(song_id)
+        return matched or song_ids
+
+    def _sync_shared_sd_dx_aliases(self, alias_map: Dict[int, List[str]]):
+        """在同一首歌的 SD/DX 双谱面之间同步不带显式谱面标签的通用别名。"""
+        songs_by_id: Dict[int, dict] = {}
+        for song in self.music_data:
+            if not isinstance(song, dict):
+                continue
+            try:
+                song_id = int(song["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            songs_by_id[song_id] = song
+
+        for sd_id, sd_song in songs_by_id.items():
+            if sd_id >= 10000 or self.is_utage_chart(sd_id):
+                continue
+            dx_id = sd_id + 10000
+            dx_song = songs_by_id.get(dx_id)
+            if dx_song is None or not self.is_same_song_variant(sd_song, dx_song):
+                continue
+            sd_general = [
+                alias
+                for alias in alias_map.get(sd_id, [])
+                if _alias_explicit_chart_type(alias) is None
+            ]
+            dx_general = [
+                alias
+                for alias in alias_map.get(dx_id, [])
+                if _alias_explicit_chart_type(alias) is None
+            ]
+            if sd_general:
+                self._add_aliases(alias_map, dx_id, sd_general)
+            if dx_general:
+                self._add_aliases(alias_map, sd_id, dx_general)
+
     def _merge_yuzu_aliases(self, data: Any, alias_map: Dict[int, List[str]]) -> int:
         count = 0
         for item in self._as_alias_entries(data):
@@ -361,6 +489,11 @@ class MaimaiAPI:
     def _merge_lxns_aliases(self, data: Any, alias_map: Dict[int, List[str]]) -> int:
         """合并落雪别名，并将落雪 ID 转换回水鱼歌曲 ID。"""
         lxns_id_map = self._build_lxns_song_id_map()
+        songs_by_id = {
+            int(song["id"]): song
+            for song in self.music_data
+            if isinstance(song, dict) and str(song.get("id", "")).isdigit()
+        }
         count = 0
         unmatched_count = 0
         for item in self._as_alias_entries(data):
@@ -375,10 +508,15 @@ class MaimaiAPI:
                 unmatched_count += 1
                 continue
 
-            for water_song_id in water_song_ids:
-                count += self._add_aliases(
-                    alias_map, water_song_id, item.get("aliases", item.get("Alias"))
+            aliases = item.get("aliases", item.get("Alias"))
+            if not isinstance(aliases, list):
+                continue
+            for alias in aliases:
+                target_ids = self._filter_song_ids_for_alias(
+                    water_song_ids, alias, songs_by_id
                 )
+                for water_song_id in target_ids:
+                    count += self._add_aliases(alias_map, water_song_id, [alias])
 
         if unmatched_count:
             logger.info(f"落雪别名中有 {unmatched_count} 条歌曲 ID 未匹配到水鱼歌曲")
@@ -387,11 +525,18 @@ class MaimaiAPI:
     def _merge_dxrating_aliases(self, data: Any, alias_map: Dict[int, List[str]]) -> int:
         """合并 DXRating 别名；该接口的 song_id 当前实际返回歌曲标题。"""
         title_map = self._build_song_title_map()
-        known_ids = {
-            int(song["id"])
-            for song in self.music_data
-            if isinstance(song, dict) and str(song.get("id", "")).isdigit()
-        }
+        songs_by_id: Dict[int, dict] = {}
+        raw_title_map: Dict[str, List[int]] = {}
+        for song in self.music_data:
+            if not isinstance(song, dict) or not str(song.get("id", "")).isdigit():
+                continue
+            sid = int(song["id"])
+            songs_by_id[sid] = song
+            raw_title = song.get("title")
+            if isinstance(raw_title, str) and raw_title:
+                raw_title_map.setdefault(raw_title, []).append(sid)
+
+        known_ids = set(songs_by_id.keys())
         count = 0
         for item in self._as_alias_entries(data):
             raw_song_id = item.get("song_id", item.get("SongID"))
@@ -400,16 +545,21 @@ class MaimaiAPI:
                 if int(raw_song_id) in known_ids:
                     song_ids = [int(raw_song_id)]
             else:
-                raw_song_id = str(raw_song_id or "").strip()
-                if raw_song_id.isdigit() and int(raw_song_id) in known_ids:
-                    song_ids = [int(raw_song_id)]
-                else:
-                    song_ids = title_map.get(self._normalize_title(raw_song_id), [])
+                raw_str = str(raw_song_id or "")
+                stripped_id = raw_str.strip()
+                if stripped_id.isdigit() and int(stripped_id) in known_ids:
+                    song_ids = [int(stripped_id)]
+                elif stripped_id:
+                    song_ids = title_map.get(self._normalize_title(stripped_id), [])
+                elif raw_str:
+                    song_ids = raw_title_map.get(raw_str, [])
 
-            for song_id in song_ids:
-                count += self._add_aliases(
-                    alias_map, song_id, [item.get("name")]
-                )
+            alias_name = item.get("name")
+            target_ids = self._filter_song_ids_for_alias(
+                song_ids, alias_name, songs_by_id
+            )
+            for song_id in target_ids:
+                count += self._add_aliases(alias_map, song_id, [alias_name])
         return count
 
     async def _fetch_alias_sources(self) -> Dict[str, Any]:
@@ -460,6 +610,7 @@ class MaimaiAPI:
 
         if not success_count or not alias_map:
             return []
+        self._sync_shared_sd_dx_aliases(alias_map)
         return [
             {"SongID": song_id, "Alias": aliases}
             for song_id, aliases in alias_map.items()
@@ -569,6 +720,7 @@ class MaimaiAPI:
 
     def set_custom_aliases(self, custom_aliases: Dict[int, List[str]]):
         """覆盖自定义别名映射并同步到 alias_data"""
+        self._alias_mutation_seq = getattr(self, "_alias_mutation_seq", 0) + 1
         self.custom_alias_map = {}
         if not custom_aliases:
             return
@@ -598,6 +750,7 @@ class MaimaiAPI:
         alias_str = alias.strip()
         if not alias_str:
             return
+        self._alias_mutation_seq = getattr(self, "_alias_mutation_seq", 0) + 1
         song_id = int(song_id)
         alias_list = self._ensure_alias_entry(song_id)
         if not any(self._equals_ignore_case(existing, alias_str) for existing in alias_list):
@@ -613,6 +766,7 @@ class MaimaiAPI:
         alias_str = alias.strip()
         if not alias_str:
             return
+        self._alias_mutation_seq = getattr(self, "_alias_mutation_seq", 0) + 1
         song_id = int(song_id)
         if song_id in self.custom_alias_map:
             self.custom_alias_map[song_id] = [
@@ -931,6 +1085,133 @@ class MaimaiAPI:
             return await self._get_lxns_player_records(qq)
         return await self._get_divingfish_player_records(qq)
 
+    @classmethod
+    def is_same_song_variant(cls, song_a: dict, song_b: dict) -> bool:
+        """判断两条记录是否为同一首歌的 SD/DX 双谱面。"""
+        if not isinstance(song_a, dict) or not isinstance(song_b, dict):
+            return False
+        if is_utage_song(song_a) or is_utage_song(song_b):
+            return False
+        type_a = str(song_a.get("type", "")).strip().casefold()
+        type_b = str(song_b.get("type", "")).strip().casefold()
+        if not type_a or not type_b or type_a == type_b:
+            return False
+        title_a = cls._normalize_title(song_a.get("title"))
+        title_b = cls._normalize_title(song_b.get("title"))
+        if not title_a or title_a != title_b:
+            return False
+        info_a = song_a.get("basic_info")
+        info_b = song_b.get("basic_info")
+        artist_a = info_a.get("artist") if isinstance(info_a, dict) else None
+        artist_b = info_b.get("artist") if isinstance(info_b, dict) else None
+        if artist_a and artist_b and artist_a != artist_b:
+            return False
+        try:
+            id_a = int(song_a.get("id"))
+            id_b = int(song_b.get("id"))
+            if abs(id_a - id_b) == 10000:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return bool(artist_a and artist_b and artist_a == artist_b)
+
+    def find_chart_variant(self, song: dict, chart_type: str) -> Optional[dict]:
+        """查找同一首歌对应 DX 或标准谱面的曲目条目。"""
+        if not isinstance(song, dict) or is_utage_song(song):
+            return None
+        want_dx = str(chart_type or "").strip().casefold() == "dx"
+        is_dx = str(song.get("type", "")).strip().casefold() == "dx"
+        if want_dx == is_dx:
+            return song
+        for candidate in self.music_data:
+            if not isinstance(candidate, dict) or is_utage_song(candidate):
+                continue
+            cand_dx = str(candidate.get("type", "")).strip().casefold() == "dx"
+            if cand_dx != want_dx:
+                continue
+            if self.is_same_song_variant(song, candidate):
+                return candidate
+        return None
+
+    def _get_search_index(
+        self, include_utage: bool
+    ) -> Tuple[
+        Dict[int, dict],
+        List[Tuple[int, dict, str, str]],
+        List[Tuple[int, dict, str, str]],
+    ]:
+        """构建或复用预规范化的歌曲标题与别名搜索索引。"""
+        music_list = self.music_data or []
+        alias_list = self.alias_data or []
+        cache_key = (
+            id(music_list),
+            len(music_list),
+            id(alias_list),
+            len(alias_list),
+            getattr(self, "_alias_mutation_seq", 0),
+            bool(include_utage),
+        )
+        cached = getattr(self, "_search_index_cache", None)
+        if isinstance(cached, dict) and cache_key in cached:
+            return cached[cache_key]
+
+        songs_by_id: Dict[int, dict] = {}
+        for song in music_list:
+            if not isinstance(song, dict):
+                continue
+            try:
+                song_id = int(song["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            songs_by_id.setdefault(song_id, song)
+
+        title_entries: List[Tuple[int, dict, str, str]] = []
+        for song_id, song in songs_by_id.items():
+            if not include_utage and is_utage_song(song):
+                continue
+            title = song.get("title")
+            if not isinstance(title, str):
+                continue
+            title_norm = self._normalize_search_text(title)
+            title_compact = self._normalize_search_text(title, compact=True)
+            if title_norm:
+                title_entries.append((song_id, song, title_norm, title_compact))
+
+        seen_aliases = set()
+        alias_entries: List[Tuple[int, dict, str, str]] = []
+        for alias_item in alias_list:
+            if not isinstance(alias_item, dict):
+                continue
+            try:
+                song_id = int(alias_item.get("SongID"))
+            except (TypeError, ValueError):
+                continue
+            song = songs_by_id.get(song_id)
+            if song is None or (not include_utage and is_utage_song(song)):
+                continue
+            aliases = alias_item.get("Alias")
+            if not isinstance(aliases, list):
+                continue
+            for alias in aliases:
+                if not isinstance(alias, str):
+                    continue
+                alias_norm = self._normalize_search_text(alias)
+                if not alias_norm:
+                    continue
+                alias_compact = self._normalize_search_text(alias, compact=True)
+                dedup_token = alias_compact or alias_norm
+                alias_key = (song_id, dedup_token)
+                if alias_key in seen_aliases:
+                    continue
+                seen_aliases.add(alias_key)
+                alias_entries.append((song_id, song, alias_norm, alias_compact))
+
+        if not isinstance(cached, dict) or len(cached) >= 4:
+            cached = {}
+        cached[cache_key] = (songs_by_id, title_entries, alias_entries)
+        self._search_index_cache = cached
+        return songs_by_id, title_entries, alias_entries
+
     async def search_songs(
         self, query: str, limit: int = 5, *, include_utage: bool = False
     ) -> List[SongSearchResult]:
@@ -950,7 +1231,7 @@ class MaimaiAPI:
 
         query_normalized = self._normalize_search_text(query)
         query_compact = self._normalize_search_text(query, compact=True)
-        if not query_normalized or not query_compact:
+        if not query_normalized:
             return []
 
         try:
@@ -958,16 +1239,9 @@ class MaimaiAPI:
         except (TypeError, ValueError):
             result_limit = 5
 
-        songs_by_id: Dict[int, dict] = {}
-        for song in self.music_data:
-            if not isinstance(song, dict):
-                continue
-            try:
-                song_id = int(song["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            songs_by_id.setdefault(song_id, song)
-
+        songs_by_id, title_entries, alias_entries = self._get_search_index(
+            include_utage
+        )
         matches: Dict[int, SongSearchResult] = {}
 
         def add_match(song_id: int, song: dict, score: int, matched_by: str):
@@ -985,40 +1259,62 @@ class MaimaiAPI:
             if song_id is not None and song_id in songs_by_id:
                 add_match(song_id, songs_by_id[song_id], 2000, "id_exact")
 
-        for song_id, song in songs_by_id.items():
-            if not include_utage and is_utage_song(song):
-                continue
-            title = song.get("title")
-            if not isinstance(title, str):
-                continue
-            scored = self._score_search_term(query, title, "title")
+        for song_id, song, title_norm, title_compact in title_entries:
+            scored = self._score_normalized_term(
+                query_normalized,
+                query_compact,
+                title_norm,
+                title_compact,
+                "title",
+                allow_fuzzy=False,
+            )
             if scored is not None:
                 add_match(song_id, song, scored[0], scored[1])
 
-        # alias_data 已经合并了多个别名源和自定义别名；这里再次按歌曲去重，
-        # 避免同一首歌拥有多个相同别名时重复参与排序。
-        seen_aliases = set()
-        for alias_item in self.alias_data:
-            if not isinstance(alias_item, dict):
-                continue
-            try:
-                song_id = int(alias_item.get("SongID"))
-            except (TypeError, ValueError):
-                continue
-            song = songs_by_id.get(song_id)
-            if song is None or (not include_utage and is_utage_song(song)):
-                continue
-            aliases = alias_item.get("Alias")
-            if not isinstance(aliases, list):
-                continue
-            for alias in aliases:
-                if not isinstance(alias, str):
+        for song_id, song, alias_norm, alias_compact in alias_entries:
+            scored = self._score_normalized_term(
+                query_normalized,
+                query_compact,
+                alias_norm,
+                alias_compact,
+                "alias",
+                allow_fuzzy=False,
+            )
+            if scored is not None:
+                add_match(song_id, song, scored[0], scored[1])
+
+        # 仅在尚无精确/前缀/包含匹配（或结果不足且最高分较低）时补充模糊匹配。
+        best_non_fuzzy = max((item.score for item in matches.values()), default=0)
+        if len(query_compact) >= 2 and (not matches or best_non_fuzzy < 720):
+            fuzzy_matcher = SequenceMatcher(None, "", query_compact)
+            for song_id, song, title_norm, title_compact in title_entries:
+                if song_id in matches:
                     continue
-                alias_key = (song_id, self._normalize_search_text(alias, compact=True))
-                if alias_key in seen_aliases:
+                scored = self._score_normalized_term(
+                    query_normalized,
+                    query_compact,
+                    title_norm,
+                    title_compact,
+                    "title",
+                    allow_fuzzy=True,
+                    fuzzy_matcher=fuzzy_matcher,
+                )
+                if scored is not None:
+                    add_match(song_id, song, scored[0], scored[1])
+
+            for song_id, song, alias_norm, alias_compact in alias_entries:
+                previous = matches.get(song_id)
+                if previous is not None and previous.score >= 720:
                     continue
-                seen_aliases.add(alias_key)
-                scored = self._score_search_term(query, alias, "alias")
+                scored = self._score_normalized_term(
+                    query_normalized,
+                    query_compact,
+                    alias_norm,
+                    alias_compact,
+                    "alias",
+                    allow_fuzzy=True,
+                    fuzzy_matcher=fuzzy_matcher,
+                )
                 if scored is not None:
                     add_match(song_id, song, scored[0], scored[1])
 
@@ -1100,18 +1396,28 @@ class MaimaiAPI:
             ),
         )
 
-    @staticmethod
-    def is_ambiguous_song_search(results: List[SongSearchResult]) -> bool:
+    @classmethod
+    def is_ambiguous_song_search(cls, results: List[SongSearchResult]) -> bool:
         """判断搜索结果是否需要用户进一步缩小范围。"""
         if len(results) < 2:
             return False
-        top, second = results[0], results[1]
+        top = results[0]
         # ID、歌曲名或别名的规范化精确匹配可以直接使用。
         if top.score >= 940:
             return False
         # 低置信度结果不应静默选中；接近的前缀/包含结果也需要提示候选。
         if top.score < 500:
             return True
+        second = next(
+            (
+                item
+                for item in results[1:]
+                if not cls.is_same_song_variant(top.song, item.song)
+            ),
+            None,
+        )
+        if second is None:
+            return False
         return second.score >= top.score - 20
 
     async def find_song(self, query: str) -> Optional[dict]:

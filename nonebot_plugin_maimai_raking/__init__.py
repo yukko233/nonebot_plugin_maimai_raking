@@ -268,12 +268,83 @@ def _utage_attached_tags() -> Tuple[str, ...]:
     """收集紧贴写法可用的宴谱标签：``宴`` 加上曲库中宴谱自带的标签。"""
     tags = {_UTAGE_ATTACHED_FALLBACK}
     for song in api.music_data:
-        if not isinstance(song, dict):
+        if not isinstance(song, dict) or not is_utage_song(song):
             continue
         title_parts = split_utage_title(song.get("title"))
         if title_parts is not None and title_parts[0]:
             tags.add(title_parts[0])
     return tuple(sorted(tags, key=len, reverse=True))
+
+
+def _detach_ranking_candidates_once(
+    text: str, utage_tags: Tuple[str, ...] = ()
+) -> List[str]:
+    """生成拆分紧贴标签后的候选写法（分别尝试拆前缀、拆后缀、以及两端同时拆）。"""
+    text = text.strip()
+    tags = tuple(
+        sorted(set(_ATTACHED_CHART_TYPE_TAGS) | set(utage_tags), key=len, reverse=True)
+    )
+    # 预计算规范化后的标签：简繁转换不便宜，避免每次比较都重跑一遍。
+    normalized_tags = tuple(
+        (tag, api._normalize_search_text(tag, compact=True)) for tag in tags
+    )
+    normalized_utage_tags = {
+        api._normalize_search_text(tag, compact=True) for tag in utage_tags
+    }
+
+    candidates: List[str] = []
+
+    def add_candidate(value: Optional[str]):
+        if value and value != text and value not in candidates:
+            candidates.append(value)
+
+    title_parts = split_utage_title(text)
+    if title_parts is not None and title_parts[0] and title_parts[1]:
+        marker_norm = api._normalize_search_text(title_parts[0], compact=True)
+        if marker_norm in normalized_utage_tags:
+            bracket_detached = f"[{title_parts[0]}] {title_parts[1]}"
+            add_candidate(bracket_detached)
+            suffix_after_bracket = _detach_ranking_tag_side(
+                bracket_detached, normalized_tags, prefix=False
+            )
+            add_candidate(suffix_after_bracket)
+
+    prefix_detached = _detach_ranking_tag_side(text, normalized_tags, prefix=True)
+    suffix_detached = _detach_ranking_tag_side(text, normalized_tags, prefix=False)
+    add_candidate(prefix_detached)
+    add_candidate(suffix_detached)
+    if prefix_detached is not None:
+        both_detached = _detach_ranking_tag_side(
+            prefix_detached, normalized_tags, prefix=False
+        )
+        add_candidate(both_detached)
+    return candidates
+
+
+def _detach_ranking_candidates(
+    query: str, utage_tags: Tuple[str, ...] = ()
+) -> List[str]:
+    """把紧贴歌曲名的谱面标签拆成独立 token 候选列表。"""
+    text = query.strip()
+    parts = text.split()
+    if len(parts) > 1:
+        difficulty_options = [(1, parts[-1])]
+        if len(parts) > 2:
+            difficulty_options.insert(0, (2, " ".join(parts[-2:])))
+        for token_count, raw_token in difficulty_options:
+            difficulty_token = _normalize_command_token(raw_token)
+            target_difficulty = _RANKING_DIFFICULTIES.get(difficulty_token)
+            if target_difficulty is not None and target_difficulty != 10:
+                song_part = " ".join(parts[:-token_count]).strip()
+                if song_part:
+                    return [
+                        f"{candidate} {raw_token}".strip()
+                        for candidate in _detach_ranking_candidates_once(
+                            song_part, utage_tags
+                        )
+                    ]
+                break
+    return _detach_ranking_candidates_once(text, utage_tags)
 
 
 def _detach_ranking_tags(query: str, utage_tags: Tuple[str, ...] = ()) -> str:
@@ -283,21 +354,8 @@ def _detach_ranking_tags(query: str, utage_tags: Tuple[str, ...] = ()) -> str:
     写法会在这里补上空格，后续仍复用按空格切分的解析逻辑；原本就带空格的
     写法不受影响。
     """
-    text = query.strip()
-    tags = tuple(
-        sorted(set(_ATTACHED_CHART_TYPE_TAGS) | set(utage_tags), key=len, reverse=True)
-    )
-    # 预计算规范化后的标签：简繁转换不便宜，避免每次比较都重跑一遍。
-    normalized_tags = tuple(
-        (tag, api._normalize_search_text(tag, compact=True)) for tag in tags
-    )
-    while True:
-        detached = _detach_ranking_tag_side(text, normalized_tags, prefix=True)
-        if detached is None:
-            detached = _detach_ranking_tag_side(text, normalized_tags, prefix=False)
-        if detached is None:
-            return text
-        text = detached
+    candidates = _detach_ranking_candidates(query, utage_tags)
+    return candidates[0] if candidates else query.strip()
 
 
 def _detach_ranking_tag_side(
@@ -328,19 +386,41 @@ def _filter_ranking_chart_results(
     if chart_type is None:
         return results
     filtered = []
+    seen_ids = set()
     for result in results:
         song = result.song
         if is_utage_song(song):
             continue
         is_dx = _normalize_command_token(str(song.get("type", ""))) == "dx"
-        if (chart_type == "dx") == is_dx:
-            filtered.append(result)
+        target_song = (
+            song
+            if (chart_type == "dx") == is_dx
+            else api.find_chart_variant(song, chart_type)
+        )
+        if target_song is None:
+            continue
+        song_id = str(target_song.get("id", ""))
+        if song_id in seen_ids:
+            continue
+        seen_ids.add(song_id)
+        filtered.append(
+            result
+            if target_song is song
+            else SongSearchResult(
+                song=target_song,
+                score=result.score,
+                matched_by=result.matched_by,
+            )
+        )
     return filtered
 
 
 def _format_song_candidates(results: List[SongSearchResult]) -> str:
+    top_score = results[0].score if results else 0
     candidates = []
     for result in results:
+        if top_score >= 700 and result.score < 500:
+            continue
         song = result.song
         if is_utage_song(song):
             continue
@@ -369,6 +449,11 @@ def _format_utage_candidates(results: List[SongSearchResult], base_query: str) -
 async def _resolve_song_query(query: str) -> Tuple[Optional[dict], Optional[str]]:
     """解析歌曲查询；结果接近时返回候选提示，避免静默误匹配。"""
     results = await api.search_songs(query, limit=5)
+    if results and results[0].score >= 940:
+        return results[0].song, None
+    song, _, search_hint = await _resolve_ranking_query(query)
+    if song is not None or search_hint is not None:
+        return song, search_hint
     if not results:
         return None, None
     if api.is_ambiguous_song_search(results):
@@ -381,26 +466,49 @@ async def _resolve_ranking_query(
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
     """解析排行榜歌曲、难度、谱面类型和宴谱标签。
 
-    优先按“标签紧贴歌曲名”的写法解析，例如 ``dx群青``、``群青标``、``宴洗脑``、
-    ``玉gdp``；万一歌曲名本身就以这些字样开头或结尾，再退回原始查询，避免把
-    歌名切坏。
+    同时支持带空格与紧贴歌曲名的标签写法（如 ``dx群青``、``群青标``、``宴洗脑``、
+    ``玉gdp``）。当原始查询本身已是精确匹配的歌曲名或别名，或匹配质量不低于
+    拆分标签后的结果时，保留原始查询，避免把 ``refrain``、``回る空うさぎ`` 等
+    正常歌名或别名误拆为标签。
     """
     query = query.strip()
-    detached = _detach_ranking_tags(query, _utage_attached_tags())
-    candidates = [detached] if detached == query else [detached, query]
-    for candidate in candidates:
-        song, target_difficulty, search_hint = await _resolve_ranking_query_once(
-            candidate
+    if not query:
+        return None, None, None
+
+    raw_song, raw_diff, raw_hint, raw_score = await _resolve_ranking_candidate(query)
+    if raw_song is not None and raw_score >= 940:
+        return raw_song, raw_diff, None
+
+    detached_candidates = _detach_ranking_candidates(query, _utage_attached_tags())
+    best_det = (None, None, None, 0)
+    for detached in detached_candidates:
+        det_song, det_diff, det_hint, det_score = await _resolve_ranking_candidate(
+            detached
         )
-        if song is not None or search_hint is not None:
-            return song, target_difficulty, search_hint
-    return None, None, None
+        if (det_song is not None or det_hint is not None) and (
+            det_score > best_det[3]
+            or (det_score == best_det[3] and det_song is not None and best_det[0] is None)
+        ):
+            best_det = (det_song, det_diff, det_hint, det_score)
+
+    if (best_det[0] is not None or best_det[2] is not None) and best_det[3] > raw_score:
+        return best_det[0], best_det[1], best_det[2]
+
+    return raw_song, raw_diff, raw_hint
 
 
 async def _resolve_ranking_query_once(
     query: str,
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
     """解析单个候选写法；解析不到歌曲时返回空结果。"""
+    song, target_difficulty, search_hint, _ = await _resolve_ranking_candidate(query)
+    return song, target_difficulty, search_hint
+
+
+async def _resolve_ranking_candidate(
+    query: str,
+) -> Tuple[Optional[dict], Optional[int], Optional[str], int]:
+    """解析单个候选写法并返回最佳匹配得分。"""
     query = query.strip()
     parts = query.split()
     chart_type = None
@@ -438,9 +546,22 @@ async def _resolve_ranking_query_once(
                     target_difficulty = None
                 break
 
+    song_parts = song_query.split()
+    while len(song_parts) > 1:
+        leading_type = _ranking_chart_type(song_parts[0])
+        trailing_type = _ranking_chart_type(song_parts[-1])
+        if leading_type is not None:
+            chart_type = leading_type
+            song_parts.pop(0)
+            continue
+        if trailing_type is not None:
+            chart_type = trailing_type
+            song_parts.pop()
+            continue
+        break
+
     # 宴谱标签也允许放在歌曲名前；原有的后置写法继续保留。方括号会在
     # compact 规范化时去掉，因此 [宴]、［宴］和宴都可以使用。
-    song_parts = song_query.split()
     utage_markers = api.get_utage_markers()
     marker_indexes = []
     if len(song_parts) > 1:
@@ -461,23 +582,51 @@ async def _resolve_ranking_query_once(
             break
     song_query = " ".join(song_parts).strip()
 
-    results = await api.search_songs(song_query, limit=5) if song_query else []
+    results = await api.search_songs(song_query, limit=20) if song_query else []
     results = _filter_ranking_chart_results(results, chart_type)
 
-    if not results:
-        return None, target_difficulty, None
-    if api.is_ambiguous_song_search(results):
-        return None, target_difficulty, _format_song_candidates(results)
     if utage_requested:
-        if is_utage_song(results[0].song):
-            return results[0].song, None, None
-        utage_results = api.get_utage_variants(results[0].song, utage_marker)
+        utage_capable = [
+            result
+            for result in results
+            if is_utage_song(result.song)
+            or bool(api.get_utage_variants(result.song, utage_marker))
+        ]
+        if utage_capable and utage_capable[0].score >= 720:
+            utage_capable = [
+                result for result in utage_capable if result.score >= 500
+            ]
+        if not utage_capable:
+            return None, target_difficulty, None, 0
+        best_score = utage_capable[0].score
+        if api.is_ambiguous_song_search(utage_capable):
+            return (
+                None,
+                target_difficulty,
+                _format_song_candidates(utage_capable),
+                best_score,
+            )
+        if is_utage_song(utage_capable[0].song):
+            return utage_capable[0].song, None, None, best_score
+        utage_results = api.get_utage_variants(utage_capable[0].song, utage_marker)
         if not utage_results:
-            return None, None, None
+            return None, None, None, 0
         if len(utage_results) > 1:
-            return None, None, _format_utage_candidates(utage_results, song_query)
-        return utage_results[0].song, None, None
-    return results[0].song, target_difficulty, None
+            return (
+                None,
+                None,
+                _format_utage_candidates(utage_results, song_query),
+                best_score,
+            )
+        return utage_results[0].song, None, None, best_score
+
+    results = results[:5]
+    if not results:
+        return None, target_difficulty, None, 0
+    best_score = results[0].score
+    if api.is_ambiguous_song_search(results):
+        return None, target_difficulty, _format_song_candidates(results), best_score
+    return results[0].song, target_difficulty, None, best_score
 
 
 def _equals_ignore_case(a: str, b: str) -> bool:
