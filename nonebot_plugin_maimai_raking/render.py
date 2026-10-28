@@ -11,6 +11,7 @@ from functools import lru_cache
 import asyncio
 import hashlib
 import sqlite3
+import httpx
 
 from .song_utils import is_cooperative_utage_song, is_utage_song
 
@@ -69,10 +70,15 @@ FONT_DIR.mkdir(exist_ok=True)
 # 缓存配置
 CACHE_SIZE = 100  # 缓存大小
 COVER_CACHE_SIZE = 50  # 封面缓存大小
+AVATAR_CACHE_SIZE = 200  # QQ 头像缓存大小
 
 # 全局缓存字典
 _icon_cache = {}
 _font_cache = {}
+_avatar_cache = {}
+_circle_mask_cache = {}
+_default_avatar_cache = {}
+_avatar_client: Optional[httpx.AsyncClient] = None
 _cover_cache = {}
 _rounded_mask_cache = {}
 
@@ -115,11 +121,11 @@ def _ensure_static_resources():
     d = ImageDraw.Draw(overlay)
     font_normal = _get_font(24)
     y = 25
-    d.text((80, y), "排名", font=font_normal, fill=(80, 80, 100), anchor="mm")
-    d.text((260, y), "玩家", font=font_normal, fill=(80, 80, 100), anchor="mm")
-    d.text((520, y), "成绩", font=font_normal, fill=(80, 80, 100), anchor="mm")
-    d.text((660, y), "DX分", font=font_normal, fill=(80, 80, 100), anchor="mm")
-    d.text((820, y), "FC/FS", font=font_normal, fill=(80, 80, 100), anchor="mm")
+    d.text((70, y), "排名", font=font_normal, fill=(80, 80, 100), anchor="mm")
+    d.text((250, y), "玩家", font=font_normal, fill=(80, 80, 100), anchor="mm")
+    d.text((540, y), "成绩", font=font_normal, fill=(80, 80, 100), anchor="mm")
+    d.text((675, y), "DX分", font=font_normal, fill=(80, 80, 100), anchor="mm")
+    d.text((805, y), "FC/FS", font=font_normal, fill=(80, 80, 100), anchor="mm")
     d.text((920, y), "评级", font=font_normal, fill=(80, 80, 100), anchor="mm")
     _STATIC_HEADER_OVERLAY = overlay
 
@@ -194,13 +200,89 @@ def _get_rounded_mask(size: int) -> Image.Image:
     """获取圆角遮罩（带缓存）"""
     if size in _rounded_mask_cache:
         return _rounded_mask_cache[size]
-    
+
     mask = Image.new("L", (size, size), 0)
     mask_draw = ImageDraw.Draw(mask)
     mask_draw.rounded_rectangle([(0, 0), (size, size)], radius=12, fill=255)
-    
+
     _rounded_mask_cache[size] = mask
     return mask
+
+
+def _get_circle_mask(size: int) -> Image.Image:
+    """获取圆形遮罩（带缓存），用于 QQ 头像"""
+    if size in _circle_mask_cache:
+        return _circle_mask_cache[size]
+
+    mask = Image.new("L", (size, size), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.ellipse([(0, 0), (size - 1, size - 1)], fill=255)
+
+    _circle_mask_cache[size] = mask
+    return mask
+
+
+def _get_default_avatar(size: int) -> Image.Image:
+    """获取默认头像（带缓存）：灰色圆形底 + 简化人形，用于头像下载失败时"""
+    if size in _default_avatar_cache:
+        return _default_avatar_cache[size]
+
+    avatar = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(avatar)
+    d.ellipse(
+        [(0, 0), (size - 1, size - 1)],
+        fill=(228, 228, 236, 255),
+        outline=(200, 200, 216, 255),
+        width=2,
+    )
+    # 头
+    d.ellipse(
+        [(int(size * 0.32), int(size * 0.18)), (int(size * 0.68), int(size * 0.54))],
+        fill=(178, 178, 194, 255),
+    )
+    # 肩（上半圆）
+    d.pieslice(
+        [(int(size * 0.20), int(size * 0.58)), (int(size * 0.80), int(size * 1.22))],
+        start=180,
+        end=360,
+        fill=(178, 178, 194, 255),
+    )
+
+    _default_avatar_cache[size] = avatar
+    return avatar
+
+
+async def _get_cached_avatar(qq: str, size: int) -> Optional[Image.Image]:
+    """获取 QQ 头像（带缓存，已缩放 + 圆形遮罩，直接可 paste）
+
+    下载失败时缓存 None（负缓存），本次进程内不再对同一 QQ 重试。
+    """
+    cache_key = f"{qq}_{size}"
+    if cache_key in _avatar_cache:
+        return _avatar_cache[cache_key]
+
+    try:
+        global _avatar_client
+        if _avatar_client is None:
+            _avatar_client = httpx.AsyncClient(timeout=5.0)
+        resp = await _avatar_client.get(
+            f"https://q1.qlogo.cn/g?b=qq&nk={qq}&s=100"
+        )
+        resp.raise_for_status()
+        avatar = Image.open(BytesIO(resp.content)).convert("RGBA")
+        avatar = avatar.resize((size, size), Image.Resampling.BILINEAR)
+        avatar.putalpha(_get_circle_mask(size))
+
+        # 限制内存缓存大小
+        if len(_avatar_cache) >= AVATAR_CACHE_SIZE:
+            del _avatar_cache[next(iter(_avatar_cache))]
+
+        _avatar_cache[cache_key] = avatar
+        return avatar
+    except Exception as e:
+        logger.warning(f"获取 QQ 头像失败: {qq}: {e}")
+        _avatar_cache[cache_key] = None
+        return None
 
 
 async def _get_cached_cover(api, song_id: int, cover_size: int) -> Optional[Image.Image]:
@@ -277,14 +359,23 @@ RATE_COLORS = {
 }
 
 
-async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], api=None) -> bytes:
+async def render_ranking_image(
+    song: dict,
+    ranking_data: List[Dict[str, Any]],
+    api=None,
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+) -> bytes:
     """渲染排行榜图片
-    
+
     Args:
         song: 歌曲信息
-        ranking_data: 排行榜数据列表
+        ranking_data: 排行榜数据列表（当前页）
         api: MaimaiAPI实例，用于获取封面
-        
+        page: 当前页码（从 1 开始）
+        total_pages: 总页数；大于 1 时在页脚标注页码与名次区间
+
     Returns:
         图片字节数据
     """
@@ -507,8 +598,20 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
     _icons_fc = {t: _get_icon(t, icon_size) for t in need_fc}
     _icons_fs = {t: _get_icon(t, icon_size) for t in need_fs}
     _icons_rate = {t: _get_icon(t, rate_icon_size) for t in need_rate}
-    fc_fs_x = 820
+    fc_fs_x = 805
     fc_fs_total_w = 2 * icon_size[0] + 5
+
+    # ── QQ 头像并发预取（避免行内串行下载） ──
+    avatar_size = 52
+    avatar_qqs = [str(data.get("qq")) for data in ranking_data if data.get("qq")]
+    _avatar_map = {}
+    if avatar_qqs:
+        fetched = await asyncio.gather(
+            *[_get_cached_avatar(qq, avatar_size) for qq in avatar_qqs],
+            return_exceptions=True,
+        )
+        for qq, avatar in zip(avatar_qqs, fetched):
+            _avatar_map[qq] = None if isinstance(avatar, Exception) else avatar
 
     # ── 行渲染循环 ──
     for i, data in enumerate(ranking_data):
@@ -534,9 +637,9 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
         )
         
         # 排名（前三名特殊显示）
-        rank_x = 80
+        rank_x = 70
         rank_y = y_offset + row_height // 2
-        
+
         if rank == 1:
             # 金色第一名
             draw.text((rank_x, rank_y), "1st", font=font_normal, fill=(255, 215, 0), anchor="mm")
@@ -549,10 +652,21 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
         else:
             # 普通排名
             draw.text((rank_x, rank_y), str(rank), font=font_normal, fill=(100, 100, 120), anchor="mm")
-        
+
+        # QQ 头像（圆形，下载失败时显示默认头像）
+        avatar = _avatar_map.get(str(data.get("qq")))
+        if avatar is None:
+            avatar = _get_default_avatar(avatar_size)
+        avatar_x = 145 - avatar_size // 2
+        img.paste(
+            avatar,
+            (avatar_x, y_offset + (row_height - avatar_size) // 2),
+            avatar,
+        )
+
         # 玩家昵称（根据长度调整字体和换行）
         nickname = data.get("nickname", "未知")
-        nickname_x = 260
+        nickname_x = 290
         nickname_y = y_offset + row_height // 2
         
         # 优化：预计算昵称长度
@@ -606,7 +720,7 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
         
         # 成绩文本（加粗显示）
         score_text = f"{achievements:.4f}%"
-        draw.text((520, y_offset + row_height // 2), score_text, font=font_normal, fill=(50, 50, 70), anchor="mm")
+        draw.text((540, y_offset + row_height // 2), score_text, font=font_normal, fill=(50, 50, 70), anchor="mm")
 
         # DX 分数
         try:
@@ -614,7 +728,7 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
         except (TypeError, ValueError):
             dx_score = 0
         draw.text(
-            (660, y_offset + row_height // 2),
+            (675, y_offset + row_height // 2),
             str(dx_score),
             font=font_normal,
             fill=(50, 50, 70),
@@ -643,7 +757,20 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
     
     # 绘制页脚（使用预渲染覆盖层）
     img.paste(_STATIC_FOOTER_OVERLAY, (0, height - footer_height), _STATIC_FOOTER_OVERLAY)
-    
+
+    # 多页时在页脚右侧标注页码与名次区间（逆wmrk 的区间从大到小）
+    if total_pages > 1 and ranking_data:
+        first_rank = ranking_data[0].get("display_rank", 1)
+        last_rank = ranking_data[-1].get("display_rank", len(ranking_data))
+        page_text = f"第 {page}/{total_pages} 页 · {first_rank}-{last_rank} 名"
+        draw.text(
+            (974, height - footer_height + 40),
+            page_text,
+            font=font_small,
+            fill=(150, 150, 170),
+            anchor="rm",
+        )
+
     # 转换为字节
     bio = BytesIO()
     # 快速压缩（compress_level=1 兼顾速度与体积）
@@ -654,10 +781,14 @@ async def render_ranking_image(song: dict, ranking_data: List[Dict[str, Any]], a
 def clear_cache():
     """清理所有缓存"""
     global _icon_cache, _font_cache, _cover_cache, _rounded_mask_cache
+    global _avatar_cache, _circle_mask_cache, _default_avatar_cache
     _icon_cache.clear()
     _font_cache.clear()
     _cover_cache.clear()
     _rounded_mask_cache.clear()
+    _avatar_cache.clear()
+    _circle_mask_cache.clear()
+    _default_avatar_cache.clear()
     _get_font_path.cache_clear()
     # 清理 emoji DB 缓存
     try:
@@ -686,6 +817,7 @@ def get_cache_stats() -> dict:
         "icon_cache_size": len(_icon_cache),
         "font_cache_size": len(_font_cache),
         "cover_cache_size": len(_cover_cache),
+        "avatar_cache_size": len(_avatar_cache),
         "mask_cache_size": len(_rounded_mask_cache),
         "font_path_cache_info": _get_font_path.cache_info()
     }
@@ -708,9 +840,9 @@ COLOR_SECTION_BG = (245, 245, 255)  # 分区背景色
 # 帮助数据
 HELP_USER_COMMANDS = [
     ("查询指令", [
-        ("wmrk <歌曲名> [难度]", "查询歌曲排行榜，可选难度和 DX/标准谱面标签（标签与歌曲名之间可不加空格）"),
-        ("逆wmrk <歌曲名> [难度]", "只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）"),
-        ("dxrk <歌曲名> [难度]", "按 DX 分从高到低查询歌曲排行榜"),
+        ("wmrk <歌曲名> [难度] [页码]", "查询歌曲排行榜，可选难度和 DX/标准谱面标签；每页 20 人，末尾加数字翻页"),
+        ("逆wmrk <歌曲名> [难度] [页码]", "只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）"),
+        ("dxrk <歌曲名> [难度] [页码]", "按 DX 分从高到低查询歌曲排行榜"),
         ("wmbm <歌曲名>", "查询歌曲详细信息（名称、ID、别名）"),
         ("wmrt [分段]", "查看本群 Rating 排行榜，如 wmrt5 查15000分段"),
     ]),

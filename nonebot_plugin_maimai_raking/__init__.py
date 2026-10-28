@@ -77,9 +77,9 @@ __plugin_meta__ = PluginMetadata(
     - 加入排行榜 [QQ号/@用户]
     - 退出排行榜 [QQ号/@用户]
     - 刷新成绩
-    - wmrk <歌曲名/别名/ID> [难度] - 按成绩排行；可在歌曲名前或后加 dx/标/宴 标签（标签与歌曲名之间可不加空格）
-    - 逆wmrk <歌曲名/别名/ID> [难度] - 只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）
-    - dxrk <歌曲名/别名/ID> [难度] - 按 DX 分排行
+    - wmrk <歌曲名/别名/ID> [难度] [页码] - 按成绩排行；可在歌曲名前或后加 dx/标/宴 标签（标签与歌曲名之间可不加空格）；每页 20 人，末尾加数字翻页
+    - 逆wmrk <歌曲名/别名/ID> [难度] [页码] - 只显示成绩垫底的玩家，名次倒序标注（最后一名在最上面）
+    - dxrk <歌曲名/别名/ID> [难度] [页码] - 按 DX 分排行
     - wmbm <歌曲名/别名/ID>
     - wmrt [分段] - 查看本群 Rating 排行榜
       例如：wmrt 查询全部，wmrt5 查询15000分段
@@ -1524,17 +1524,42 @@ remove_alias_command = on_command(
 toggle_wmrt = on_command("开启wmrt", aliases={"关闭wmrt"}, priority=10, block=True, 
                         permission=SUPERUSER | GROUP_ADMIN | GROUP_OWNER)
 
+_RANKING_PAGE_SIZE = 20
+
+
+def _extract_page_number(query: str) -> Tuple[str, Optional[int]]:
+    """剥离排行榜查询末尾的页码。
+
+    页码必须与歌名/难度以空格分隔的纯数字（支持全角），返回 (剩余查询, 页码)；
+    末尾不是有效页码时原样返回 (原查询, None)。
+    """
+    parts = query.rsplit(None, 1)
+    if len(parts) != 2:
+        return query, None
+    base, token = parts
+    token = _normalize_command_token(token)
+    if not token.isdigit():
+        return query, None
+    page = int(token)
+    base = base.strip()
+    if page < 1 or not base:
+        return query, None
+    return base, page
+
+
 def _sort_ranking_data(
     ranking_data: List[dict],
     *,
     sort_by: str = "achievements",
     ascending: bool = False,
-    limit: int = 20,
-) -> List[dict]:
-    """排序、截断并写入图片里显示的名次，返回图片的显示顺序。
+    page: int = 1,
+    page_size: int = _RANKING_PAGE_SIZE,
+) -> Tuple[List[dict], int, int]:
+    """排序、分页并写入图片里显示的名次，返回 (当前页行, 实际页码, 总页数)。
 
-    ``ascending`` 供逆wmrk 使用：只取成绩垫底的若干名，名次同样倒序，垫底的
-    人名次等于参与人数，自上而下依次递减（43、42、41……）。
+    ``ascending`` 供逆wmrk 使用：第一页取成绩垫底的若干名，名次同样倒序，垫底的
+    人名次等于参与人数，自上而下依次递减（43、42、41……）。页码超出范围时
+    回落到最后一页。
     """
     def _numeric_value(value) -> float:
         try:
@@ -1552,16 +1577,21 @@ def _sort_ranking_data(
             reverse=not ascending,
         )
 
-    # 名次取自参与统计的全量玩家，再限制显示前20名
+    # 名次取自参与统计的全量玩家，再按页截取
     total_players = len(ranking_data)
-    ranking_data = ranking_data[:limit]
+    total_pages = max(1, (total_players + page_size - 1) // page_size)
+    page = min(max(page, 1), total_pages)
+    start = (page - 1) * page_size
+    page_data = ranking_data[start:start + page_size]
 
     rows = []
-    for index, item in enumerate(ranking_data):
+    for index, item in enumerate(page_data):
         row = dict(item)
-        row["display_rank"] = total_players - index if ascending else index + 1
+        row["display_rank"] = (
+            total_players - (start + index) if ascending else start + index + 1
+        )
         rows.append(row)
-    return rows
+    return rows, page, total_pages
 
 
 async def _handle_song_ranking(
@@ -1585,14 +1615,29 @@ async def _handle_song_ranking(
             "请输入歌曲名称、别名或 ID！\n"
             "例如: wmrk 群青\n"
             "可选难度: wmrk 群青 紫\n"
+            "翻页: wmrk 群青 2（末尾加页码，每页 20 人）\n"
             "谱面标签: wmrk dx 群青 / wmrk dx群青 / wmrk 群青 标准（空格可省略）\n"
             "宴谱: wmrk 宴 原歌名/别名（标签前后均可，空格可省略，如 宴太空哈利 / 太空哈利宴 / 玉gdp）"
         )
         return
-    
-    # 获取歌曲信息，并安全解析可选难度参数。
+
+    # 剥离末尾页码；若去掉页码后搜不到歌曲，则把数字当作歌名一部分重试，
+    # 兼容以数字结尾的歌名（页码必须与歌名/难度以空格分隔）。
+    page = 1
+    page_query, page_number = _extract_page_number(query)
     try:
-        song, target_difficulty, search_hint = await _resolve_ranking_query(query)
+        if page_number is not None:
+            song, target_difficulty, search_hint = await _resolve_ranking_query(
+                page_query
+            )
+            if song is None and search_hint is None:
+                song, target_difficulty, search_hint = await _resolve_ranking_query(
+                    query
+                )
+            else:
+                page = page_number
+        else:
+            song, target_difficulty, search_hint = await _resolve_ranking_query(query)
     except Exception as e:
         logger.error(f"查找歌曲时出错: {e}")
         await matcher.finish("❌ 查询失败，请稍后重试！")
@@ -1668,14 +1713,16 @@ async def _handle_song_ranking(
         max_difficulty = max(r["level_index"] for r in ranking_data)
         ranking_data = [r for r in ranking_data if r["level_index"] == max_difficulty]
     
-    # 排序、截断并决定图片里的显示顺序
-    ranking_data = _sort_ranking_data(
-        ranking_data, sort_by=sort_by, ascending=ascending
+    # 排序、按页截取并决定图片里的显示顺序
+    ranking_data, page, total_pages = _sort_ranking_data(
+        ranking_data, sort_by=sort_by, ascending=ascending, page=page
     )
-    
+
     # 生成排行榜图片
     try:
-        image_bytes = await render_ranking_image(song, ranking_data, api)
+        image_bytes = await render_ranking_image(
+            song, ranking_data, api, page=page, total_pages=total_pages
+        )
     except Exception as e:
         logger.error(f"生成排行榜图片时出错: {e}")
         await matcher.finish("❌ 生成图片失败，请稍后重试！")
