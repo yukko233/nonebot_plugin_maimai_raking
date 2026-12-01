@@ -1143,6 +1143,10 @@ async def _(bot: Bot, event: GroupMessageEvent):
             )
             return
         
+        # 读取本地缓存的上一次成绩，用于计算 Rating 增量。
+        previous = await db.get_user_records(user_id, source=source)
+        previous_rating = previous.get("rating") if isinstance(previous, dict) else None
+
         # 更新成绩
         await db.update_user_records(user_id, records)
         
@@ -1151,13 +1155,18 @@ async def _(bot: Bot, event: GroupMessageEvent):
         
         # 获取更新后的信息
         nickname = records.get("nickname", "未知")
-        rating = records.get("rating", 0)
+        rating = records.get("rating")
+        rating_text = f"{rating if rating is not None else 0}"
+        if rating is not None and previous_rating is not None:
+            delta = rating - previous_rating
+            if delta:
+                rating_text += f"（{delta:+g}）"
         
         # 发送成功消息
         await refresh_records.send(
             f"✅ 成绩刷新完成！\n"
             f"昵称: {nickname}\n"
-            f"Rating: {rating}"
+            f"Rating: {rating_text}"
         )
         
     except OAuthError as e:
