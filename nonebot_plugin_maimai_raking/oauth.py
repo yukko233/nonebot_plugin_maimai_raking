@@ -62,11 +62,12 @@ class OAuthManager:
         self.client_secret = client_secret.strip()
         self.scope = scope.strip() or "prober.records.read"
         self.authorization_server = authorization_server.rstrip("/")
-        self.client = httpx.AsyncClient(timeout=10.0)
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=10.0))
         self._locks: Dict[str, asyncio.Lock] = {}
         self._discovery: Dict[str, Any] = {}
         self._discovery_expires_at = 0.0
         self._discovery_lock: Optional[asyncio.Lock] = None
+        self._qq_subject_retired = False
 
     @property
     def is_configured(self) -> bool:
@@ -460,9 +461,14 @@ class OAuthManager:
             try:
                 return await self._exchange_token(qq, f"ref:{self.subject_ref(qq)}")
             except OAuthConsentRequired as ref_error:
+                if self._qq_subject_retired:
+                    raise ref_error
                 try:
                     return await self._exchange_token(qq, f"qq:{qq}")
-                except OAuthError:
+                except OAuthError as qq_error:
+                    if qq_error.code == "invalid_request" and "retired" in qq_error.message.lower():
+                        self._qq_subject_retired = True
+                        logger.info("水鱼服务端已停用当前客户端的 subject=qq: 兼容回退，后续将仅使用 ref: 标识")
                     raise ref_error
 
     async def invalidate_access_token(self, qq: str):
@@ -533,16 +539,53 @@ class OAuthManager:
 
         deadline = time.monotonic() + timeout
         endpoint = await self._endpoint("token_endpoint", self.TOKEN_ENDPOINT)
+        consecutive_transient_errors = 0
+        max_consecutive_transient_errors = 5
         while time.monotonic() < deadline:
             # 按服务端返回的 interval 等待后再首次轮询，避免触发 slow_down。
             await asyncio.sleep(interval)
             if time.monotonic() >= deadline:
                 break
-            response = await self._post(
-                endpoint,
-                data=data,
-                operation="设备码轮询",
-            )
+            try:
+                response = await self._post(
+                    endpoint,
+                    data=data,
+                    operation="设备码轮询",
+                )
+            except OAuthError as exc:
+                # 轮询期间偶发网络超时/抖动不应立即终止授权流程，继续重试直到连续失败超限或过期。
+                consecutive_transient_errors += 1
+                if (
+                    exc.status_code is None
+                    and consecutive_transient_errors < max_consecutive_transient_errors
+                    and time.monotonic() < deadline
+                ):
+                    logger.warning(
+                        f"水鱼 OAuth 设备码轮询临时网络失败，将继续重试 "
+                        f"({consecutive_transient_errors}/{max_consecutive_transient_errors}): "
+                        f"{self._sanitize_log_text(exc.message)}"
+                    )
+                    continue
+                raise
+
+            if response.status_code >= 500:
+                consecutive_transient_errors += 1
+                error = self._error_from_response(response)
+                self._log_response_failure(
+                    "设备码轮询",
+                    endpoint,
+                    response,
+                    data=data,
+                    error=error,
+                )
+                if (
+                    consecutive_transient_errors < max_consecutive_transient_errors
+                    and time.monotonic() < deadline
+                ):
+                    continue
+                raise error
+
+            consecutive_transient_errors = 0
             payload = self._json(response)
             if 200 <= response.status_code < 300 and payload.get("access_token"):
                 return await self._save_token(qq, payload)
